@@ -148,18 +148,23 @@ struct BrevAPI {
 
     let key: String
 
-    func call(_ method: String, _ path: String) async throws -> Any {
-        guard let url = URL(string: Self.base + path) else { throw APIError.other("bad url") }
+    /// path 以 https:// 开头时直接用（dev-plane 的 Connect API 在另一个域名上）
+    func call(_ method: String, _ path: String, body: Any? = nil) async throws -> Any {
+        guard let url = URL(string: path.hasPrefix("https://") ? path : Self.base + path) else { throw APIError.other("bad url") }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let body { req.httpBody = try JSONSerialization.data(withJSONObject: body) }
         let (data, resp) = try await Self.session.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
             var msg = String(data: data.prefix(400), encoding: .utf8) ?? ""
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let m = (obj["message"] as? String) ?? (obj["error"] as? String) { msg = m }
+               let m = (obj["message"] as? String) ?? (obj["error"] as? String)
+                    ?? ((obj["errors"] as? [[String: Any]])?.compactMap { $0["message"] as? String }.joined(separator: "; ")) {
+                msg = m
+            }
             throw APIError.http(code, msg)
         }
         if data.isEmpty { return NSNull() }
@@ -173,6 +178,105 @@ struct BrevAPI {
     }
     func start(_ id: String) async throws { _ = try await call("PUT", "api/workspaces/\(id)/start") }
     func stop(_ id: String) async throws { _ = try await call("PUT", "api/workspaces/\(id)/stop") }
+    func delete(_ id: String) async throws { _ = try await call("DELETE", "api/workspaces/\(id)") }
+
+    /// 和 `brev create` 发的请求体一致（VM 模式、默认模板/规格、Jupyter）
+    func create(orgID: String, name: String, type: InstanceTypeOption, diskGiB: Int) async throws -> [String: Any] {
+        let body: [String: Any] = [
+            "name": name,
+            "cloudCredId": type.cloudCredID,
+            "workspaceClassId": "2x8",
+            "workspaceTemplateId": "4nbb4lg2s",
+            "description": "",
+            "isStoppable": false,
+            "primaryApplicationId": "",
+            "applications": NSNull(),
+            "startupScript": "", "gitRepo": "", "initBranch": "", "startupScriptPath": "", "dotBrevPath": "",
+            "ideConfig": NSNull(), "repos": NSNull(), "execs": NSNull(),
+            "reposV1": [String: Any](), "execsV1": [String: Any](),
+            "instanceType": type.type,
+            "diskStorage": "\(diskGiB)Gi",
+            "baseImage": "",
+            "vmOnlyMode": false,
+            "vmBuild": ["forceJupyterInstall": true],
+            "portMappings": [String: Any](),
+            "files": NSNull(), "labels": NSNull(),
+            "workspaceVersion": "v1",
+            "launchJupyterOnStart": false,
+        ]
+        return try await call("POST", "api/organizations/\(orgID)/workspaces", body: body) as? [String: Any] ?? [:]
+    }
+
+    /// 这个 org 能开的机型（和 `brev search` 同一个接口）
+    func instanceTypes(orgID: String) async throws -> [InstanceTypeOption] {
+        let body: [String: Any] = [
+            "organizationId": orgID,
+            "options": ["includeUnavailable": false, "includePreemptible": false, "includeCpu": true,
+                        "uniqueInstanceType": true, "skipAccessFilter": false],
+        ]
+        let res = try await call("POST", "https://api.brev.dev/devplaneapi.v1.InstanceService/ListOrganizationAvailableInstanceTypes", body: body)
+        let items = (res as? [String: Any])?["items"] as? [[String: Any]] ?? []
+        return items.compactMap(InstanceTypeOption.init(json:)).sorted { ($0.price, $0.type) < ($1.price, $1.type) }
+    }
+}
+
+/// 可以创建的机型
+struct InstanceTypeOption: Identifiable, Hashable {
+    var type: String
+    var gpuName: String      // "" = 纯 CPU
+    var gpuCount: Int
+    var gpuMemory: String
+    var vcpu: Int
+    var memory: String
+    var price: Double
+    var provider: String
+    var cloudCredID: String
+    var stoppable: Bool
+    var deployTime: String
+    var fixedDisk: String    // 自带固定大小的盘时非空（如 "1TiB"），否则磁盘大小可选
+    var diskPricePerGBHr: Double
+    var id: String { type }
+
+    var isGPU: Bool { !gpuName.isEmpty }
+    var gpuLabel: String { isGPU ? "\(gpuCount)× \(gpuName)" : "CPU" }
+    var gpuSort: String { isGPU ? gpuName : "~" }  // 排序时 CPU 放最后
+    var vcpuSort: Int { vcpu }
+
+    init?(json j: [String: Any]) {
+        func s(_ v: Any?) -> String { (v as? String) ?? (v as? NSNumber)?.stringValue ?? "" }
+        type = s(j["type"])
+        cloudCredID = s(j["cloudCredId"])
+        guard !type.isEmpty, !cloudCredID.isEmpty, (j["isAvailable"] as? Bool) ?? true else { return nil }
+        let g = (j["supportedGpus"] as? [[String: Any]])?.first
+        gpuName = s(g?["name"])
+        gpuCount = (g?["count"] as? NSNumber)?.intValue ?? 0
+        gpuMemory = s(g?["memory"])
+        vcpu = (j["vcpu"] as? NSNumber)?.intValue ?? 0
+        memory = prettySize(s(j["memory"]))
+        price = Double(s((j["basePrice"] as? [String: Any])?["amount"])) ?? 0
+        provider = s(j["provider"])
+        stoppable = (j["stoppable"] as? Bool) ?? false
+        deployTime = s(j["estimatedDeployTime"])
+        let st = (j["supportedStorage"] as? [[String: Any]])?.first
+        let size = s(st?["size"])
+        fixedDisk = (size.isEmpty || size == "0B") ? "" : size
+        diskPricePerGBHr = Double(s((st?["pricePerGbHr"] as? [String: Any])?["amount"])) ?? 0
+    }
+
+    init(type: String, gpuName: String, gpuCount: Int, gpuMemory: String, vcpu: Int, memory: String, price: Double,
+         provider: String, stoppable: Bool = true, deployTime: String = "7m0s", fixedDisk: String = "", diskPricePerGBHr: Double = 0.00014) {
+        self.type = type; self.gpuName = gpuName; self.gpuCount = gpuCount; self.gpuMemory = gpuMemory
+        self.vcpu = vcpu; self.memory = memory; self.price = price; self.provider = provider; self.cloudCredID = "demo"
+        self.stoppable = stoppable; self.deployTime = deployTime; self.fixedDisk = fixedDisk; self.diskPricePerGBHr = diskPricePerGBHr
+    }
+
+    /// 每小时总价：机器 + 可选磁盘
+    func hourly(diskGiB: Int) -> Double { price + (fixedDisk.isEmpty ? Double(diskGiB) * diskPricePerGBHr : 0) }
+}
+
+/// Brev 实例名：小写字母、数字、连字符，字母开头，不以连字符结尾
+func validInstanceName(_ s: String) -> Bool {
+    s.range(of: "^[a-z][a-z0-9-]{0,62}$", options: .regularExpression) != nil && !s.hasSuffix("-")
 }
 
 // MARK: - Model
@@ -286,6 +390,22 @@ enum Demo {
         AppConfig(orgs: orgNames.map { OrgConfig(name: $0, api_key: "demo") }, last_org: orgNames[0], show_all: false, language: nil)
     }
 
+    static let instanceTypes: [InstanceTypeOption] = [
+        .init(type: "n2d-highcpu-2", gpuName: "", gpuCount: 0, gpuMemory: "", vcpu: 2, memory: "2 GiB", price: 0.05, provider: "gcp"),
+        .init(type: "n2d-standard-8", gpuName: "", gpuCount: 0, gpuMemory: "", vcpu: 8, memory: "32 GiB", price: 0.27, provider: "gcp"),
+        .init(type: "m8g.4xlarge", gpuName: "", gpuCount: 0, gpuMemory: "", vcpu: 16, memory: "64 GiB", price: 0.72, provider: "aws"),
+        .init(type: "g4dn.xlarge", gpuName: "T4", gpuCount: 1, gpuMemory: "16GiB", vcpu: 4, memory: "16 GiB", price: 0.53, provider: "aws"),
+        .init(type: "g2-standard-8:nvidia-l4:1", gpuName: "L4", gpuCount: 1, gpuMemory: "24GiB", vcpu: 8, memory: "32 GiB", price: 0.85, provider: "gcp"),
+        .init(type: "gpu_1x_a10", gpuName: "A10", gpuCount: 1, gpuMemory: "24GiB", vcpu: 30, memory: "200 GiB", price: 0.90, provider: "lambda-labs", stoppable: false, deployTime: "10m0s", fixedDisk: "1.4TiB"),
+        .init(type: "g6e.xlarge", gpuName: "L40S", gpuCount: 1, gpuMemory: "48GiB", vcpu: 4, memory: "32 GiB", price: 1.86, provider: "aws"),
+        .init(type: "a100-80gb.1x", gpuName: "A100", gpuCount: 1, gpuMemory: "80GiB", vcpu: 12, memory: "85 GiB", price: 1.98, provider: "gcp"),
+        .init(type: "a100-80gb.2x", gpuName: "A100", gpuCount: 2, gpuMemory: "80GiB", vcpu: 24, memory: "170 GiB", price: 3.96, provider: "gcp"),
+        .init(type: "gpu_1x_h100_pcie", gpuName: "H100", gpuCount: 1, gpuMemory: "80GiB", vcpu: 26, memory: "200 GiB", price: 4.55, provider: "lambda-labs", stoppable: false, deployTime: "10m0s", fixedDisk: "1TiB"),
+        .init(type: "gpu-h100-sxm.1gpu-16vcpu-200gb", gpuName: "H100", gpuCount: 1, gpuMemory: "80GiB", vcpu: 16, memory: "200 GiB", price: 5.40, provider: "nebius"),
+        .init(type: "gpu-h200-sxm.1gpu-16vcpu-200gb", gpuName: "H200", gpuCount: 1, gpuMemory: "141GiB", vcpu: 16, memory: "200 GiB", price: 5.40, provider: "nebius"),
+        .init(type: "gpu-h100-sxm.8gpu-128vcpu-1600gb", gpuName: "H100", gpuCount: 8, gpuMemory: "80GiB", vcpu: 128, memory: "1600 GiB", price: 43.20, provider: "nebius", fixedDisk: "1000GiB"),
+    ]
+
     private static func make(_ org: String, _ id: String, _ name: String, _ status: String, _ gpu: String,
                              _ type: String, _ price: Double, _ access: Access, health: String = "HEALTHY") -> Instance {
         Instance(id: id, org: org, name: name, status: status, statusMessage: "", health: health, instanceType: type,
@@ -382,6 +502,13 @@ final class SSHEntries {
             }
         }
         if changed { try? save() }
+    }
+
+    /// 实例被删除后去掉它的 Host 条目
+    func remove(ids: Set<String>) {
+        let before = entries.count
+        entries.removeAll { ids.contains($0.id) }
+        if entries.count != before { try? save() }
     }
 
     private func save() throws {
@@ -506,9 +633,15 @@ enum Launcher {
 
 struct OrgMeta { var orgID: String; var me: String; var myKey: String }
 struct PendingAction {
-    var target: String
+    var target: String   // RUNNING / STOPPED / DELETED
     var since: Date
-    var label: String { target == "RUNNING" ? tr("启动中…", "Starting…") : tr("停止中…", "Stopping…") }
+    var label: String {
+        switch target {
+        case "RUNNING": return tr("启动中…", "Starting…")
+        case "DELETED": return tr("删除中…", "Deleting…")
+        default: return tr("停止中…", "Stopping…")
+        }
+    }
 }
 
 @MainActor
@@ -542,6 +675,10 @@ final class Store: ObservableObject {
     @Published var pendingAction: [String: PendingAction] = [:]
     @Published var pendingOpen: [String: LaunchKind] = [:]
     @Published var message = ""
+    @Published var showNewInstance = false
+    /// 正在删除的实例：id -> (org, 名称)。从列表里消失 = 删除完成
+    private var deleting: [String: (org: String, name: String)] = [:]
+    private var typesCache: [String: (at: Date, list: [InstanceTypeOption])] = [:]
 
     private var meta: [String: OrgMeta] = [:]
     private var probing: Set<String> = []
@@ -632,6 +769,7 @@ final class Store: ObservableObject {
             instancesByOrg[org.name] = list
             errorByOrg[org.name] = nil
             lastRefresh[org.name] = Date()
+            finishDeletes(org.name, list)
             reconcile(list)
             runTestHook(org.name, list)
         } catch {
@@ -640,10 +778,24 @@ final class Store: ObservableObject {
         }
     }
 
+    /// 删除请求发出后，实例从列表里消失才算删完
+    private func finishDeletes(_ org: String, _ list: [Instance]) {
+        let present = Set(list.map(\.id))
+        let done = deleting.filter { $0.value.org == org && !present.contains($0.key) }
+        guard !done.isEmpty else { return }
+        for (id, d) in done {
+            deleting[id] = nil
+            pendingAction[id] = nil
+            pendingOpen[id] = nil
+            note(tr("\(d.name) 已删除", "\(d.name) has been deleted"))
+        }
+        SSHEntries.shared.remove(ids: Set(done.keys))
+    }
+
     private func reconcile(_ list: [Instance]) {
         SSHEntries.shared.syncExisting(list)
         for inst in list {
-            if let p = pendingAction[inst.id] {
+            if let p = pendingAction[inst.id], p.target != "DELETED" {
                 if inst.status == p.target || inst.status == "FAILURE" || Date().timeIntervalSince(p.since) > 1800 {
                     pendingAction[inst.id] = nil
                     if inst.status == p.target {
@@ -656,7 +808,7 @@ final class Store: ObservableObject {
                 }
             }
             if let kind = pendingOpen[inst.id] {
-                if inst.status == "FAILURE" || inst.isStopped && pendingAction[inst.id] == nil {
+                if inst.status == "FAILURE" || inst.status == "DELETING" || inst.isStopped && pendingAction[inst.id] == nil {
                     pendingOpen[inst.id] = nil
                 } else if inst.isRunning && !probing.contains(inst.id) {
                     probeThenOpen(inst, kind)
@@ -725,6 +877,62 @@ final class Store: ObservableObject {
             }
         }
         refreshNow(list.first?.org)
+    }
+
+    /// 删除实例（不可恢复：磁盘一起删）
+    func delete(_ list: [Instance]) async {
+        if isDemoMode { note(tr("演示模式：不会真的删除", "Demo mode: nothing is deleted")); return }
+        for inst in list {
+            guard let org = orgConfig(inst.org) else { continue }
+            do {
+                try await BrevAPI(key: org.api_key).delete(inst.id)
+                deleting[inst.id] = (inst.org, inst.name)
+                pendingAction[inst.id] = PendingAction(target: "DELETED", since: Date())
+                pendingOpen[inst.id] = nil
+                note(tr("已请求删除 \(inst.name)", "Requested deletion of \(inst.name)"))
+            } catch {
+                note(tr("删除 \(inst.name) 失败：\(error.localizedDescription)", "Failed to delete \(inst.name): \(error.localizedDescription)"))
+            }
+        }
+        refreshNow(list.first?.org)
+    }
+
+    private func orgMeta(_ org: OrgConfig) async throws -> OrgMeta {
+        if let m = meta[org.name] { return m }
+        await refresh(org)
+        if let m = meta[org.name] { return m }
+        throw APIError.other(errorByOrg[org.name] ?? tr("无法读取 org 信息", "Couldn't load the org"))
+    }
+
+    /// 这个 org 能开的机型（缓存 10 分钟）
+    func instanceTypes(_ orgName: String, force: Bool = false) async throws -> [InstanceTypeOption] {
+        if isDemoMode { return Demo.instanceTypes }
+        if !force, let c = typesCache[orgName], Date().timeIntervalSince(c.at) < 600 { return c.list }
+        guard let org = orgConfig(orgName) else { return [] }
+        let m = try await orgMeta(org)
+        let list = try await BrevAPI(key: org.api_key).instanceTypes(orgID: m.orgID)
+        typesCache[orgName] = (Date(), list)
+        return list
+    }
+
+    /// 创建实例；openWhenReady 非空时，实例就绪（SSH 可连）后自动打开
+    func create(org orgName: String, name: String, type: InstanceTypeOption, diskGiB: Int, openWhenReady: LaunchKind?) async throws {
+        if isDemoMode { note(tr("演示模式：不会真的创建", "Demo mode: nothing is created")); return }
+        guard let org = orgConfig(orgName) else { return }
+        let m = try await orgMeta(org)
+        let w = try await BrevAPI(key: org.api_key).create(orgID: m.orgID, name: name, type: type, diskGiB: diskGiB)
+        let inst = parseInstance(w, org: orgName, me: m.me, myKey: m.myKey)
+        if !inst.id.isEmpty {
+            // 立刻显示在列表里，不用等下一次刷新
+            if !(instancesByOrg[orgName] ?? []).contains(where: { $0.id == inst.id }) {
+                instancesByOrg[orgName, default: []].append(inst)
+            }
+            if let k = openWhenReady { pendingOpen[inst.id] = k }
+        }
+        note(openWhenReady == nil
+             ? tr("已创建 \(name)（\(type.gpuLabel)），部署大约需要 \(type.deployTime)", "Created \(name) (\(type.gpuLabel)); deploying takes about \(type.deployTime)")
+             : tr("已创建 \(name)，就绪后会用\(openWhenReady!.label)打开", "Created \(name); it will open in \(openWhenReady!.label) once it's ready"))
+        refreshNow(orgName)
     }
 
     func startThenOpen(_ inst: Instance, _ kind: LaunchKind) async {
@@ -855,6 +1063,11 @@ struct BrevConsoleApp: App {
         }
         .defaultSize(width: 1100, height: 620)
         .commands {
+            CommandGroup(replacing: .newItem) {
+                Button(tr("新建实例…", "New Instance…")) { store.showNewInstance = true }
+                    .keyboardShortcut("n")
+                    .disabled(store.selectedOrg == nil)
+            }
             CommandGroup(after: .toolbar) {
                 Button(tr("刷新", "Refresh")) { store.refreshNow() }.keyboardShortcut("r")
                 Divider()
@@ -901,12 +1114,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             var captured = false
             // 优先用窗口服务器合成后的真实画面（含玻璃侧边栏/工具栏和阴影）；自己的窗口不需要录屏权限
-            if let win = NSApp.windows.first(where: { $0.isVisible }),
-               let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") {
-                typealias CreateImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
-                let createImage = unsafeBitCast(sym, to: CreateImage.self)
-                // kCGWindowListOptionIncludingWindow = 8；kCGWindowImageBestResolution = 8（含窗口阴影）
-                if let cg = createImage(.null, 8, UInt32(win.windowNumber), 8)?.takeRetainedValue() {
+            if let win = NSApp.windows.first(where: { $0.isVisible && $0.sheetParent == nil }),
+               let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImageFromArray") {
+                // 主窗口 + 正在显示的 sheet 一起合成；kCGWindowImageBestResolution = 8（含窗口阴影）
+                typealias FromArray = @convention(c) (CGRect, CFArray, UInt32) -> Unmanaged<CGImage>?
+                let fromArray = unsafeBitCast(sym, to: FromArray.self)
+                var ids: [UnsafeRawPointer?] = [win.attachedSheet?.windowNumber, win.windowNumber]
+                    .compactMap { $0 }.map { UnsafeRawPointer(bitPattern: UInt($0)) }
+                if let arr = CFArrayCreate(nil, &ids, ids.count, nil),
+                   let cg = fromArray(.null, arr, 8)?.takeRetainedValue() {
                     let rep = NSBitmapImageRep(cgImage: cg)
                     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
                     captured = true
@@ -1103,6 +1319,12 @@ struct InstancesView: View {
     @State private var selection = Set<Instance.ID>()
     @State private var search = ""
     @State private var sortOrder = [KeyPathComparator(\Instance.statusRank), KeyPathComparator(\Instance.name)]
+    @State private var deleteRequest: DeleteRequest?
+
+    private func askDelete(_ list: [Instance]) {
+        let deletable = list.filter { store.pendingAction[$0.id]?.target != "DELETED" && $0.status != "DELETING" }
+        if !deletable.isEmpty { deleteRequest = DeleteRequest(instances: deletable) }
+    }
 
     private var all: [Instance] { store.instances(org) }
     private var rows: [Instance] {
@@ -1133,8 +1355,19 @@ struct InstancesView: View {
         .navigationTitle(org)
         .searchable(text: $search, placement: .toolbar, prompt: tr("搜索名称 / ID / 机型", "Search name / ID / type"))
         .toolbar { toolbar }
+        .sheet(isPresented: $store.showNewInstance) { NewInstanceSheet(org: org).environmentObject(store) }
+        .sheet(item: $deleteRequest) { DeleteSheet(request: $0).environmentObject(store) }
         .onAppear {
             if isDemoMode, selection.isEmpty, let i = rows.first(where: { $0.name == "eval-harness" }) { selection = [i.id] }
+            // 截图用：BREV_CONSOLE_DEMO_SHEET=new|delete
+            switch ProcessInfo.processInfo.environment["BREV_CONSOLE_DEMO_SHEET"] {
+            case "new"?: DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { store.showNewInstance = true }
+            case "delete"?:
+                if let i = rows.first(where: { $0.name == "notebook-dev" }) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { askDelete([i]) }
+                }
+            default: break
+            }
         }
     }
 
@@ -1184,15 +1417,23 @@ struct InstancesView: View {
         } primaryAction: { ids in
             if let inst = all.first(where: { ids.contains($0.id) }) { launch(inst, .vscode) }
         }
+        .onDeleteCommand { askDelete(selected) }   // ⌘⌫
         .overlay {
             if rows.isEmpty {
                 if store.instancesByOrg[org] == nil {
                     ProgressView(tr("加载中…", "Loading…"))
                 } else {
-                    ContentUnavailableView(search.isEmpty ? tr("没有实例", "No Instances") : tr("没有匹配的实例", "No Matching Instances"),
-                                           systemImage: "server.rack",
-                                           description: Text(store.showAll ? "" : tr("当前只显示「我的/共享」。可以在工具栏切到「全部」。",
-                                                                                     "Showing only Mine / Shared. Switch to All in the toolbar.")))
+                    ContentUnavailableView {
+                        Label(search.isEmpty ? tr("没有实例", "No Instances") : tr("没有匹配的实例", "No Matching Instances"),
+                              systemImage: "server.rack")
+                    } description: {
+                        Text(store.showAll ? "" : tr("当前只显示「我的/共享」。可以在工具栏切到「全部」。",
+                                                     "Showing only Mine / Shared. Switch to All in the toolbar."))
+                    } actions: {
+                        if search.isEmpty {
+                            Button(tr("新建实例…", "New Instance…")) { store.showNewInstance = true }
+                        }
+                    }
                 }
             }
         }
@@ -1223,6 +1464,10 @@ struct InstancesView: View {
             confirm = ConfirmRequest(kind: .stop, instances: stoppable)
         }
         .disabled(stoppable.isEmpty)
+        Divider()
+        Button(list.count > 1 ? tr("删除 \(list.count) 个实例…", "Delete \(list.count) Instances…") : tr("删除…", "Delete…"), role: .destructive) {
+            askDelete(list)
+        }
     }
 
     private func launch(_ inst: Instance, _ kind: LaunchKind) {
@@ -1250,6 +1495,11 @@ struct InstancesView: View {
         ToolbarItemGroup(placement: .primaryAction) {
             let startable = selected.filter { $0.isStopped }
             let stoppable = selected.filter { $0.isRunning }
+            Button { store.showNewInstance = true } label: {
+                Label(tr("新建实例", "New Instance"), systemImage: "plus")
+            }
+            .help(tr("新建实例（⌘N）", "New instance (⌘N)"))
+
             Button { confirm = ConfirmRequest(kind: .start, instances: startable) } label: {
                 Label(tr("启动", "Start"), systemImage: "play.fill")
             }
@@ -1261,6 +1511,12 @@ struct InstancesView: View {
             }
             .disabled(stoppable.isEmpty)
             .help(tr("停止选中的实例", "Stop the selected instances"))
+
+            Button { askDelete(selected) } label: {
+                Label(tr("删除", "Delete"), systemImage: "trash")
+            }
+            .disabled(selected.isEmpty)
+            .help(tr("删除选中的实例（⌘⌫）", "Delete the selected instances (⌘⌫)"))
 
             Button { if let i = selected.first { launch(i, .terminal) } } label: {
                 Label(tr("终端", "Terminal"), systemImage: "terminal")
@@ -1344,5 +1600,334 @@ struct AddOrgSheet: View {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+}
+
+// MARK: - New instance
+
+/// "3GiB768MiB" -> "3.8 GiB"；"1TiB376GiB" -> "1.4 TiB"；"80GiB" -> "80 GiB"
+func prettySize(_ s: String) -> String {
+    let units: [String: Double] = ["KiB": 1.0 / 1048576, "MiB": 1.0 / 1024, "GiB": 1, "TiB": 1024, "PiB": 1048576,
+                                   "KB": 1.0 / 1048576, "MB": 1.0 / 1024, "GB": 1, "TB": 1024]
+    guard let re = try? NSRegularExpression(pattern: "([0-9.]+)\\s*([KMGTP]i?B)") else { return s }
+    var gib = 0.0, found = false
+    for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
+        guard let r1 = Range(m.range(at: 1), in: s), let r2 = Range(m.range(at: 2), in: s),
+              let n = Double(s[r1]), let u = units[String(s[r2])] else { continue }
+        gib += n * u
+        found = true
+    }
+    guard found else { return s }
+    func fmt(_ v: Double) -> String { v >= 10 || v == v.rounded() ? String(format: "%.0f", v) : String(format: "%.1f", v) }
+    return gib >= 1024 ? "\(fmt(gib / 1024)) TiB" : "\(fmt(gib)) GiB"
+}
+
+/// "7m0s" -> "~7 min"
+func prettyDuration(_ s: String) -> String {
+    guard let m = s.range(of: "^[0-9]+(?=m)", options: .regularExpression) else { return s }
+    return tr("约 \(s[m]) 分钟", "~\(s[m]) min")
+}
+
+struct NewInstanceSheet: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+    let org: String
+
+    @State private var name = ""
+    @State private var types: [InstanceTypeOption] = []
+    @State private var loading = true
+    @State private var loadError = ""
+    @State private var wantGPU = true
+    @State private var gpuFilter = ""
+    @State private var search = ""
+    @State private var selection: InstanceTypeOption.ID?
+    @State private var sortOrder = [KeyPathComparator(\InstanceTypeOption.price)]
+    @State private var diskGiB = 120
+    @State private var openAfter: LaunchKind? = nil
+    @State private var busy = false
+    @State private var error = ""
+
+    private var gpuNames: [String] { Array(Set(types.filter(\.isGPU).map(\.gpuName))).sorted() }
+    private var rows: [InstanceTypeOption] {
+        types.filter { t in
+            (wantGPU ? t.isGPU && (gpuFilter.isEmpty || t.gpuName == gpuFilter) : !t.isGPU) &&
+            (search.isEmpty || [t.type, t.provider, t.gpuName].contains { $0.localizedCaseInsensitiveContains(search) })
+        }
+        .sorted(using: sortOrder)
+    }
+    private var chosen: InstanceTypeOption? { rows.first { $0.id == selection } }
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespaces) }
+    private var nameTaken: Bool { store.instances(org).contains { $0.name == trimmedName } }
+    private var nameOK: Bool { validInstanceName(trimmedName) && !nameTaken }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(tr("在 \(org) 新建实例", "New Instance in \(org)")).font(.headline)
+
+            HStack(alignment: .firstTextBaseline) {
+                Text(tr("名称", "Name")).frame(width: 60, alignment: .leading)
+                VStack(alignment: .leading, spacing: 4) {
+                    TextField(tr("例如 my-gpu-box", "e.g. my-gpu-box"), text: $name)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 300)
+                    if !trimmedName.isEmpty && !validInstanceName(trimmedName) {
+                        Text(tr("只能用小写字母、数字和连字符，并以字母开头", "Use lowercase letters, numbers and dashes, starting with a letter"))
+                            .font(.caption).foregroundStyle(.red)
+                    } else if nameTaken {
+                        Text(tr("这个 org 里已经有同名实例", "This org already has an instance with that name"))
+                            .font(.caption).foregroundStyle(.red)
+                    }
+                }
+            }
+
+            HStack {
+                Picker("", selection: $wantGPU) {
+                    Text("GPU").tag(true)
+                    Text("CPU").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                if wantGPU {
+                    Picker(tr("型号", "Model"), selection: $gpuFilter) {
+                        Text(tr("全部 GPU", "Any GPU")).tag("")
+                        Divider()
+                        ForEach(gpuNames, id: \.self) { Text($0).tag($0) }
+                    }
+                    .fixedSize()
+                }
+                Spacer()
+                TextField(tr("搜索机型 / 云厂商", "Search type / provider"), text: $search)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 220)
+            }
+
+            typeTable
+                .frame(minHeight: 280)
+
+            options
+            footer
+        }
+        .padding(20)
+        .frame(width: 880, height: 600)
+        .task { await load(force: false) }
+    }
+
+    private var typeTable: some View {
+        Table(rows, selection: $selection, sortOrder: $sortOrder) {
+            TableColumn("GPU", value: \.gpuSort) { t in Text(t.gpuLabel).fontWeight(t.isGPU ? .medium : .regular) }
+                .width(min: 70, ideal: 115)
+            TableColumn(tr("显存", "VRAM")) { t in Text(t.isGPU ? prettySize(t.gpuMemory) : "—").foregroundStyle(.secondary) }
+                .width(min: 50, ideal: 60)
+            TableColumn("vCPU", value: \.vcpuSort) { t in Text("\(t.vcpu)").monospacedDigit() }
+                .width(min: 40, ideal: 45)
+            TableColumn(tr("内存", "RAM")) { t in Text(t.memory) }
+                .width(min: 55, ideal: 70)
+            TableColumn(tr("磁盘", "Disk")) { t in
+                Text(t.fixedDisk.isEmpty ? tr("可选", "Custom") : prettySize(t.fixedDisk)).foregroundStyle(.secondary)
+            }
+            .width(min: 55, ideal: 70)
+            TableColumn(tr("云厂商", "Provider"), value: \.provider) { t in
+                HStack(spacing: 4) {
+                    Text(t.provider)
+                    if !t.stoppable {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                            .help(tr("不能停止，删除前一直计费", "Can't be stopped; bills until deleted"))
+                    }
+                }
+            }
+            .width(min: 90, ideal: 115)
+            TableColumn(tr("$/小时", "$/hr"), value: \.price) { t in Text(String(format: "$%.2f", t.price)).monospacedDigit() }
+                .width(min: 50, ideal: 60)
+            TableColumn(tr("机型", "Type"), value: \.type) { t in Text(t.type).foregroundStyle(.secondary) }
+                .width(min: 120, ideal: 230)
+        }
+        .overlay {
+            if loading {
+                ProgressView(tr("正在读取可用机型…", "Loading available types…"))
+            } else if !loadError.isEmpty {
+                ContentUnavailableView {
+                    Label(tr("读取机型失败", "Couldn't Load Types"), systemImage: "exclamationmark.triangle")
+                } description: { Text(loadError) } actions: {
+                    Button(tr("重试", "Retry")) { Task { await load(force: true) } }
+                }
+            } else if rows.isEmpty {
+                ContentUnavailableView(tr("没有匹配的机型", "No Matching Types"), systemImage: "magnifyingglass")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var options: some View {
+        HStack(spacing: 24) {
+            HStack {
+                Text(tr("磁盘", "Disk"))
+                if let t = chosen, !t.fixedDisk.isEmpty {
+                    Text(tr("\(prettySize(t.fixedDisk))（机型自带）", "\(prettySize(t.fixedDisk)) included")).foregroundStyle(.secondary)
+                } else {
+                    TextField("", value: $diskGiB, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 70)
+                        .multilineTextAlignment(.trailing)
+                    Stepper("", value: $diskGiB, in: 20...16000, step: 20).labelsHidden()
+                    Text("GiB").foregroundStyle(.secondary)
+                }
+            }
+            Picker(tr("就绪后", "When ready"), selection: $openAfter) {
+                Text(tr("什么都不做", "Do nothing")).tag(LaunchKind?.none)
+                Text(tr("用 VS Code 打开", "Open in VS Code")).tag(LaunchKind?.some(.vscode))
+                Text(tr("用终端打开", "Open in Terminal")).tag(LaunchKind?.some(.terminal))
+            }
+            .fixedSize()
+        }
+    }
+
+    private var footer: some View {
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 3) {
+                if let t = chosen {
+                    Text("\(t.gpuLabel) · \(t.vcpu) vCPU · \(t.memory) · \(t.provider) · \(tr("部署", "deploys in")) \(prettyDuration(t.deployTime))")
+                        .font(.callout)
+                    if !t.stoppable {
+                        Label(tr("这个机型不能停止：在删除之前会一直计费。", "This type can't be stopped: it bills until you delete it."),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout).foregroundStyle(.orange)
+                    }
+                } else if !loading && loadError.isEmpty {
+                    Text(tr("从上面的列表里选一个机型", "Pick a machine type from the list above")).font(.callout).foregroundStyle(.secondary)
+                }
+                if !error.isEmpty { Text(error).font(.callout).foregroundStyle(.red).lineLimit(3) }
+            }
+            Spacer()
+            Button(tr("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+            Button {
+                Task { await create() }
+            } label: {
+                if busy {
+                    Text(tr("创建中…", "Creating…"))
+                } else if let t = chosen {
+                    Text(String(format: tr("创建 · $%.2f/小时", "Create · $%.2f/hr"), t.hourly(diskGiB: diskGiB)))
+                } else {
+                    Text(tr("创建", "Create"))
+                }
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(busy || chosen == nil || !nameOK || diskGiB < 20)
+        }
+    }
+
+    private func load(force: Bool) async {
+        loading = true
+        loadError = ""
+        defer { loading = false }
+        do {
+            types = try await store.instanceTypes(org, force: force)
+            if isDemoMode, ProcessInfo.processInfo.environment["BREV_CONSOLE_DEMO_SHEET"] != nil {
+                name = "llama-eval"
+                selection = "a100-80gb.1x"
+                openAfter = .vscode
+            }
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
+
+    private func create() async {
+        guard let t = chosen else { return }
+        busy = true
+        error = ""
+        defer { busy = false }
+        do {
+            try await store.create(org: org, name: trimmedName, type: t, diskGiB: diskGiB, openWhenReady: openAfter)
+            dismiss()
+        } catch {
+            self.error = tr("创建失败：", "Create failed: ") + error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Delete
+
+struct DeleteRequest: Identifiable {
+    let id = UUID()
+    let instances: [Instance]
+}
+
+struct DeleteSheet: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+    let request: DeleteRequest
+    @State private var typed = ""
+
+    private var list: [Instance] { request.instances }
+    /// 单个：输入实例名；多个：输入 "delete N"
+    private var phrase: String { list.count == 1 ? list[0].name : "delete \(list.count)" }
+    private var title: String {
+        list.count == 1 ? tr("删除 \(list[0].name)？", "Delete \(list[0].name)?") : tr("删除 \(list.count) 个实例？", "Delete \(list.count) instances?")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: "trash.fill")
+                    .font(.system(size: 26))
+                    .foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline)
+                    Text(tr("实例和它的磁盘会被永久删除，上面的文件无法恢复。删除完成后停止计费。",
+                            "The instance and its disk are permanently deleted, and files on it can't be recovered. Billing stops once it's gone."))
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(list) { i in
+                    HStack(spacing: 6) {
+                        Circle().fill(statusColor(i.status)).frame(width: 8, height: 8)
+                        Text(i.name).fontWeight(.medium)
+                        Text("· \(i.gpu == "—" ? i.instanceType : i.gpu) · \(i.status)").foregroundStyle(.secondary)
+                        Spacer()
+                        if i.access != .mine {
+                            Text(i.access == .shared ? tr("共享给你的", "Shared with you") : tr("别人的", "Someone else's"))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .font(.callout)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.6)))
+
+            if list.contains(where: { $0.access != .mine }) {
+                Label(tr("其中有别人创建的实例，删除会同时删掉他们的工作。", "Some of these were created by someone else. Deleting removes their work too."),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("\(tr("输入", "Type")) \(Text(phrase).font(.body.monospaced()).bold()) \(tr("以确认：", "to confirm:"))")
+                    .font(.callout)
+                TextField(phrase, text: $typed)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body.monospaced())
+            }
+
+            HStack {
+                Spacer()
+                Button(tr("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(list.count == 1 ? tr("删除实例", "Delete Instance") : tr("删除 \(list.count) 个实例", "Delete \(list.count) Instances")) {
+                    let l = list
+                    dismiss()
+                    Task { await store.delete(l) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(typed.trimmingCharacters(in: .whitespaces) != phrase)
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
     }
 }
