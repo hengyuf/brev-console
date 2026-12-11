@@ -313,8 +313,12 @@ struct Instance: Identifiable, Hashable {
     var user: String
     var proxyHost: String
     var keyAuthorized: Bool
+    var envStatus: Int = -1   // environment.status（dev-plane 枚举值），调试用
 
     var isRunning: Bool { status == "RUNNING" }
+    /// 和 `brev delete` 一样：部署中不能删（等 RUNNING 之后再删）
+    var isSettingUp: Bool { status == "DEPLOYING" }
+    var canDelete: Bool { !isSettingUp && status != "DELETING" }
     var isStopped: Bool { status == "STOPPED" }
     var isTransitional: Bool { !["RUNNING", "STOPPED", "FAILURE"].contains(status) }
     var homeDir: String { "/home/\(user)" }
@@ -378,7 +382,19 @@ func parseInstance(_ w: [String: Any], org: String, me: String, myKey: String) -
         statusMessage: str(w["statusMessage"]), health: str(w["healthStatus"]),
         instanceType: str(w["instanceType"]), gpu: gpu, price: price, access: access,
         host: str(w["dns"]), port: portNum == 0 ? 22 : portNum, user: user.isEmpty ? "ubuntu" : user,
-        proxyHost: str(w["sshProxyHostname"]), keyAuthorized: keyAuthorized)
+        proxyHost: str(w["sshProxyHostname"]), keyAuthorized: keyAuthorized,
+        envStatus: (env?["status"] as? NSNumber)?.intValue ?? -1)
+}
+
+/// 调试用：BREV_CONSOLE_DEBUG_LOG=/path 时把状态栏消息等追加写到这个文件
+func debugLog(_ s: String) {
+    guard let path = ProcessInfo.processInfo.environment["BREV_CONSOLE_DEBUG_LOG"] else { return }
+    let line = "\(ISO8601DateFormatter().string(from: Date())) \(s)\n"
+    if let h = FileHandle(forWritingAtPath: path) {
+        h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
+    } else {
+        try? line.write(toFile: path, atomically: true, encoding: .utf8)
+    }
 }
 
 // MARK: - Demo data（全部是虚构的，仅用于截图 / 试用界面）
@@ -729,6 +745,7 @@ final class Store: ObservableObject {
     func note(_ s: String) {
         // 和状态栏里「更新于」同一种时间格式
         message = "\(Date().formatted(Date.FormatStyle(date: .omitted, time: .standard, locale: L10n.locale)))  \(s)"
+        debugLog("note: \(s)")
     }
 
     // MARK: refresh loop
@@ -772,6 +789,7 @@ final class Store: ObservableObject {
             finishDeletes(org.name, list)
             reconcile(list)
             runTestHook(org.name, list)
+            runLiveTestHooks(org.name, list)
         } catch {
             errorByOrg[org.name] = error.localizedDescription
             lastRefresh[org.name] = Date()
@@ -845,6 +863,58 @@ final class Store: ObservableObject {
         }
     }
 
+    /// 端到端测试用（会真的创建/删除实例并产生费用）：
+    ///   BREV_CONSOLE_TEST_CREATE="org|名称|机型|磁盘GiB"  首次刷新该 org 后创建
+    ///   BREV_CONSOLE_TEST_DELETE="org|名称"  该实例（必须是自己的）RUNNING 后：写 SSH 条目、探测 SSH，然后删除
+    ///   BREV_CONSOLE_WATCH="名称"  每次刷新把它的状态写进 BREV_CONSOLE_DEBUG_LOG
+    private var testCreateDone = false
+    private var testDeleteDone = false
+    private func runLiveTestHooks(_ org: String, _ list: [Instance]) {
+        let env = ProcessInfo.processInfo.environment
+        if let w = env["BREV_CONSOLE_WATCH"] {
+            for i in list where i.name == w {
+                debugLog("watch \(i.name) id=\(i.id) status=\(i.status) env=\(i.envStatus) health=\(i.health) host=\(i.host):\(i.port) proxy=\(i.proxyHost) msg=\(i.statusMessage)")
+            }
+        }
+        if !testCreateDone, let p = env["BREV_CONSOLE_TEST_CREATE"]?.split(separator: "|").map(String.init), p.count == 4, p[0] == org {
+            testCreateDone = true
+            if list.contains(where: { $0.name == p[1] }) {
+                note("test: \(p[1]) already exists; not creating")
+            } else {
+                Task {
+                    do {
+                        let types = try await instanceTypes(org)
+                        guard let t = types.first(where: { $0.type == p[2] }) else { note("test: type \(p[2]) not found"); return }
+                        debugLog("test: creating \(p[1]) as \(t.type) \(t.gpuLabel) $\(t.price)/hr disk \(p[3])GiB")
+                        try await create(org: org, name: p[1], type: t, diskGiB: Int(p[3]) ?? 120, openWhenReady: nil)
+                    } catch {
+                        note("test: create failed: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+        if !testDeleteDone, let p = env["BREV_CONSOLE_TEST_DELETE"]?.split(separator: "|").map(String.init), p.count == 2, p[0] == org,
+           let inst = list.first(where: { $0.name == p[1] && $0.access == .mine }), inst.isRunning {
+            testDeleteDone = true
+            Task {
+                if let alias = try? SSHEntries.shared.upsert(inst) {
+                    var ok = false
+                    for attempt in 1...12 {
+                        let (code, out) = await Launcher.capture("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias,
+                                                                                  "hostname; nproc; df -h / | tail -1"], timeout: 30)
+                        debugLog("test: ssh \(alias) attempt \(attempt) exit=\(code) out=\(out.replacingOccurrences(of: "\n", with: " | "))")
+                        if code == 0 { ok = true; break }
+                        try? await Task.sleep(for: .seconds(15))
+                    }
+                    debugLog("test: ssh \(ok ? "OK" : "FAILED")")
+                }
+                let current = instances(org).first { $0.id == inst.id } ?? inst
+                debugLog("test: deleting \(current.name) (status \(current.status))")
+                await delete([current])
+            }
+        }
+    }
+
     // MARK: actions
 
     func start(_ list: [Instance]) async {
@@ -884,6 +954,11 @@ final class Store: ObservableObject {
         if isDemoMode { note(tr("演示模式：不会真的删除", "Demo mode: nothing is deleted")); return }
         for inst in list {
             guard let org = orgConfig(inst.org) else { continue }
+            if !inst.canDelete {
+                note(inst.isSettingUp ? tr("\(inst.name) 还在部署，等它 RUNNING 之后才能删除", "\(inst.name) is still deploying; it can be deleted once it's running")
+                                      : tr("\(inst.name) 已经在删除了", "\(inst.name) is already being deleted"))
+                continue
+            }
             do {
                 try await BrevAPI(key: org.api_key).delete(inst.id)
                 deleting[inst.id] = (inst.org, inst.name)
@@ -930,7 +1005,7 @@ final class Store: ObservableObject {
             if let k = openWhenReady { pendingOpen[inst.id] = k }
         }
         note(openWhenReady == nil
-             ? tr("已创建 \(name)（\(type.gpuLabel)），部署大约需要 \(type.deployTime)", "Created \(name) (\(type.gpuLabel)); deploying takes about \(type.deployTime)")
+             ? tr("已创建 \(name)（\(type.gpuLabel)），部署\(prettyDuration(type.deployTime))", "Created \(name) (\(type.gpuLabel)); deploying takes \(prettyDuration(type.deployTime))")
              : tr("已创建 \(name)，就绪后会用\(openWhenReady!.label)打开", "Created \(name); it will open in \(openWhenReady!.label) once it's ready"))
         refreshNow(orgName)
     }
@@ -1322,8 +1397,12 @@ struct InstancesView: View {
     @State private var deleteRequest: DeleteRequest?
 
     private func askDelete(_ list: [Instance]) {
-        let deletable = list.filter { store.pendingAction[$0.id]?.target != "DELETED" && $0.status != "DELETING" }
-        if !deletable.isEmpty { deleteRequest = DeleteRequest(instances: deletable) }
+        let deletable = list.filter { store.pendingAction[$0.id]?.target != "DELETED" && $0.canDelete }
+        if !deletable.isEmpty {
+            deleteRequest = DeleteRequest(instances: deletable)
+        } else if let i = list.first(where: \.isSettingUp) {
+            store.note(tr("\(i.name) 还在部署，等它 RUNNING 之后才能删除", "\(i.name) is still deploying; it can be deleted once it's running"))
+        }
     }
 
     private var all: [Instance] { store.instances(org) }
