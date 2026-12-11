@@ -64,6 +64,7 @@ On first launch, click **Add Org** and paste an org's Brev API key.
 - **Debug hooks.** `BREV_CONSOLE_SNAPSHOT=/tmp/x.png` saves the app's own window as a PNG after a few seconds, with no screen-recording permission needed. `BREV_CONSOLE_TEST_OPEN="org/instance/vscode|terminal|sshconfig"` opens an instance at launch.
 - **Demo mode.** `BREV_CONSOLE_DEMO=1` starts the app with made-up orgs and instances. It makes no network calls and writes no config files. Add `BREV_CONSOLE_LANG=en|zh` and `BREV_CONSOLE_APPEARANCE=light|dark` to pick the language and theme, which is how the screenshots above were made. `BREV_CONSOLE_DEMO_SHEET=new|delete` opens the New Instance or Delete sheet at launch.
 - **Live test hooks** (these create and delete a real instance and cost money): `BREV_CONSOLE_TEST_CREATE="org|name|type|diskGiB"`, `BREV_CONSOLE_TEST_DELETE="org|name"` (waits until it's RUNNING, checks SSH, then deletes; only your own instances), `BREV_CONSOLE_WATCH=name` and `BREV_CONSOLE_DEBUG_LOG=/path` to log each status change.
+- **UI stress test** (read-only): `BREV_CONSOLE_TEST_TOGGLE_ALL=n` flips Mine/All n times after loading. Add `BREV_CONSOLE_TEST_SCROLL=1`, `BREV_CONSOLE_TEST_ANIMATE=1`, `BREV_CONSOLE_TEST_SELECT='*'`, `BREV_CONSOLE_TEST_SORT=name|owner|price|gpu` or `BREV_CONSOLE_TEST_STAY=seconds` to vary it.
 
 ---
 

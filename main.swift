@@ -726,6 +726,41 @@ final class Store: ObservableObject {
             Task { @MainActor in self?.tick() }
         }
         for org in cfg.orgs { Task { await refresh(org) } }
+        // 调试用：BREV_CONSOLE_TEST_TOGGLE_ALL=次数  数据加载后反复切换「我的/全部」
+        if let n = ProcessInfo.processInfo.environment["BREV_CONSOLE_TEST_TOGGLE_ALL"].flatMap(Int.init) {
+            Task { @MainActor in
+                while selectedOrg.flatMap({ instancesByOrg[$0] }) == nil { try? await Task.sleep(for: .milliseconds(200)) }
+                try? await Task.sleep(for: .seconds(1))
+                func table(_ v: NSView?) -> NSTableView? {
+                    guard let v else { return nil }
+                    if let t = v as? NSTableView, t.numberOfColumns > 1 { return t }
+                    for c in v.subviews { if let t = table(c) { return t } }
+                    return nil
+                }
+                let scroll = ProcessInfo.processInfo.environment["BREV_CONSOLE_TEST_SCROLL"] != nil
+                for i in 1...n {
+                    if ProcessInfo.processInfo.environment["BREV_CONSOLE_TEST_ANIMATE"] != nil {
+                        withAnimation { showAll.toggle() }
+                    } else {
+                        showAll.toggle()
+                    }
+                    debugLog("toggle \(i): showAll=\(showAll) rows=\(instances(selectedOrg).filter { showAll || $0.access != .other }.count)")
+                    try? await Task.sleep(for: .milliseconds(800))
+                    if scroll, showAll, let t = table(NSApp.windows.first(where: { $0.isVisible })?.contentView) {
+                        t.scrollRowToVisible(max(0, t.numberOfRows - 1))
+                        debugLog("  scrolled to row \(t.numberOfRows - 1), selected=\(t.selectedRowIndexes.map { $0 })")
+                    }
+                    try? await Task.sleep(for: .milliseconds(800))
+                }
+                let stay = Int(ProcessInfo.processInfo.environment["BREV_CONSOLE_TEST_STAY"] ?? "") ?? 0
+                if stay > 0 {
+                    if !showAll { showAll = true }
+                    debugLog("staying in All for \(stay)s")
+                    try? await Task.sleep(for: .seconds(stay))
+                }
+                debugLog("toggle test finished without crashing")
+            }
+        }
     }
 
     // MARK: helpers
@@ -783,8 +818,8 @@ final class Store: ObservableObject {
             guard let m = meta[org.name], orgConfig(org.name) != nil else { return }
             let raw = try await api.workspaces(orgID: m.orgID)
             let list = raw.map { parseInstance($0, org: org.name, me: m.me, myKey: m.myKey) }
-            instancesByOrg[org.name] = list
-            errorByOrg[org.name] = nil
+            if instancesByOrg[org.name] != list { instancesByOrg[org.name] = list }  // 没变化就不触发表格更新
+            if errorByOrg[org.name] != nil { errorByOrg[org.name] = nil }
             lastRefresh[org.name] = Date()
             finishDeletes(org.name, list)
             reconcile(list)
@@ -1438,6 +1473,20 @@ struct InstancesView: View {
         .sheet(item: $deleteRequest) { DeleteSheet(request: $0).environmentObject(store) }
         .onAppear {
             if isDemoMode, selection.isEmpty, let i = rows.first(where: { $0.name == "eval-harness" }) { selection = [i.id] }
+            switch ProcessInfo.processInfo.environment["BREV_CONSOLE_TEST_SORT"] {
+            case "name"?: sortOrder = [KeyPathComparator(\Instance.name)]
+            case "name-desc"?: sortOrder = [KeyPathComparator(\Instance.name, order: .reverse)]
+            case "owner"?: sortOrder = [KeyPathComparator(\Instance.accessSort)]
+            case "price"?: sortOrder = [KeyPathComparator(\Instance.priceSort, order: .reverse)]
+            case "gpu"?: sortOrder = [KeyPathComparator(\Instance.gpu)]
+            default: break
+            }
+            if let n = ProcessInfo.processInfo.environment["BREV_CONSOLE_TEST_SELECT"] {
+                Task { @MainActor in
+                    while rows.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+                    if let i = (n == "*" ? rows.first : all.first(where: { $0.name == n })) { selection = [i.id]; debugLog("selected \(i.name)") }
+                }
+            }
             // 截图用：BREV_CONSOLE_DEMO_SHEET=new|delete
             switch ProcessInfo.processInfo.environment["BREV_CONSOLE_DEMO_SHEET"] {
             case "new"?: DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { store.showNewInstance = true }
@@ -1497,6 +1546,10 @@ struct InstancesView: View {
             if let inst = all.first(where: { ids.contains($0.id) }) { launch(inst, .vscode) }
         }
         .onDeleteCommand { askDelete(selected) }   // ⌘⌫
+        // 切换「我的/全部」时整张表重建，而不是让 NSTableView 增量插入几十行：
+        // macOS 上 SwiftUI Table 增量插入大量行时会在 _doAutomaticRowHeightsForInsertedAndVisibleRows 里抛异常崩溃
+        .id(store.showAll)
+        .transaction { $0.disablesAnimations = true; $0.animation = nil }
         .overlay {
             if rows.isEmpty {
                 if store.instancesByOrg[org] == nil {
