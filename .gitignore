@@ -1,0 +1,8 @@
+.DS_Store
+*.app/
+build/
+# never commit keys or generated configs
+config.json
+ssh_config
+ssh_entries.json
+*.command
