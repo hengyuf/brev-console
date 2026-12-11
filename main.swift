@@ -75,6 +75,7 @@ enum L10n {
 
     /// 让系统提供的菜单（文件/编辑/窗口…）也用同一种语言，重启应用后生效
     static func applyToSystemMenus() {
+        if isDemoMode { return }
         switch current {
         case .system: UserDefaults.standard.removeObject(forKey: "AppleLanguages")
         case .zh: UserDefaults.standard.set(["zh-Hans"], forKey: "AppleLanguages")
@@ -85,6 +86,9 @@ enum L10n {
 
 /// tr("中文", "English")：按当前语言取字符串
 func tr(_ zh: String, _ en: String) -> String { L10n.isEnglish ? en : zh }
+
+/// 演示模式（BREV_CONSOLE_DEMO=1）：假数据、不联网、不写任何配置文件。用于截图。
+let isDemoMode = ProcessInfo.processInfo.environment["BREV_CONSOLE_DEMO"] != nil
 
 // MARK: - Config
 
@@ -108,6 +112,7 @@ func loadConfig() -> AppConfig {
 }
 
 func saveConfig(_ cfg: AppConfig) {
+    if isDemoMode { return }
     let enc = JSONEncoder()
     enc.outputFormatting = [.prettyPrinted, .sortedKeys]
     if let data = try? enc.encode(cfg), let text = String(data: data, encoding: .utf8) {
@@ -272,6 +277,49 @@ func parseInstance(_ w: [String: Any], org: String, me: String, myKey: String) -
         proxyHost: str(w["sshProxyHostname"]), keyAuthorized: keyAuthorized)
 }
 
+// MARK: - Demo data（全部是虚构的，仅用于截图 / 试用界面）
+
+enum Demo {
+    static let orgNames = ["acme-research", "vision-lab", "llm-infra"]
+
+    static func config() -> AppConfig {
+        AppConfig(orgs: orgNames.map { OrgConfig(name: $0, api_key: "demo") }, last_org: orgNames[0], show_all: false, language: nil)
+    }
+
+    private static func make(_ org: String, _ id: String, _ name: String, _ status: String, _ gpu: String,
+                             _ type: String, _ price: Double, _ access: Access, health: String = "HEALTHY") -> Instance {
+        Instance(id: id, org: org, name: name, status: status, statusMessage: "", health: health, instanceType: type,
+                 gpu: gpu, price: price, access: access, host: "demo.invalid", port: 22, user: "ubuntu",
+                 proxyHost: "", keyAuthorized: true)
+    }
+
+    static func instances(_ org: String) -> [Instance] {
+        switch org {
+        case "acme-research":
+            return [
+                make(org, "k3v9x2mpa", "llama-sft-8xh100", "RUNNING", "8× H100", "gpu-h100-sxm.8gpu-128vcpu-1600gb", 43.20, .mine),
+                make(org, "p7q2w8zrt", "eval-harness", "RUNNING", "1× A100", "a100-80gb.1x", 1.98, .mine),
+                make(org, "d4n6b1yhs", "rl-rollouts", "STARTING", "2× A100", "a100-80gb.2x", 3.96, .mine),
+                make(org, "m2c8f5tlq", "data-prep", "RUNNING", "—", "n2d-standard-16", 0.54, .shared),
+                make(org, "w9e3r7ukj", "notebook-dev", "STOPPED", "1× L4", "g2-standard-16:nvidia-l4:1", 0.85, .mine),
+                make(org, "a6s1g4hvo", "ablation-sweep", "STOPPED", "4× A100", "a100-80gb.4x", 7.92, .shared),
+                make(org, "z5x0c2nbi", "teammate-sandbox", "RUNNING", "1× H200", "gpu-h200-sxm.1gpu-16vcpu-200gb", 5.40, .other),
+            ]
+        case "vision-lab":
+            return [
+                make(org, "q1w2e3r4t", "diffusion-ft", "RUNNING", "4× H100", "gpu-h100-sxm.4gpu-64vcpu-800gb", 21.60, .mine),
+                make(org, "y5u6i7o8p", "label-tool", "STOPPED", "—", "n2d-highmem-8", 0.45, .mine),
+            ]
+        default:
+            return [
+                make(org, "f9g8h7j6k", "inference-gw", "RUNNING", "2× L40S", "g6e.12xlarge", 10.49, .mine),
+                make(org, "l5z4x3c2v", "kv-cache-bench", "RUNNING", "1× H100", "gpu-h100-sxm.1gpu-16vcpu-200gb", 5.40, .shared),
+                make(org, "b1n2m3a4s", "ci-runner", "STOPPED", "—", "c3-highmem-4", 0.34, .mine),
+            ]
+        }
+    }
+}
+
 // MARK: - SSH config entries (~/.config/brev-console/ssh_config, Include'd from ~/.ssh/config)
 
 struct SSHEntry: Codable {
@@ -337,6 +385,7 @@ final class SSHEntries {
     }
 
     private func save() throws {
+        if isDemoMode { return }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try writePrivate(String(data: try enc.encode(entries), encoding: .utf8)!, to: Paths.sshEntries)
@@ -376,6 +425,7 @@ final class SSHEntries {
 
     /// 确保 ~/.ssh/config 第一行 Include 我们的文件（首次修改前备份）
     func ensureInclude() throws {
+        if isDemoMode { return }
         let fm = FileManager.default
         let line = "Include \"\(Paths.sshConfig.path)\""
         let existing = (try? String(contentsOf: Paths.userSSHConfig, encoding: .utf8)) ?? ""
@@ -498,10 +548,11 @@ final class Store: ObservableObject {
     private var timer: Timer?
 
     init() {
-        let cfg = loadConfig()
+        let cfg = isDemoMode ? Demo.config() : loadConfig()
         config = cfg
         showAll = cfg.show_all ?? false
-        let lang = AppLanguage(rawValue: cfg.language ?? "") ?? .system
+        let envLang = ProcessInfo.processInfo.environment["BREV_CONSOLE_LANG"].flatMap { AppLanguage(rawValue: $0) }
+        let lang = envLang ?? AppLanguage(rawValue: cfg.language ?? "") ?? .system
         language = lang
         L10n.current = lang
         L10n.applyToSystemMenus()
@@ -509,6 +560,14 @@ final class Store: ObservableObject {
             selectedOrg = last
         } else {
             selectedOrg = cfg.orgs.first?.name
+        }
+        if isDemoMode {
+            for org in cfg.orgs {
+                instancesByOrg[org.name] = Demo.instances(org.name)
+                lastRefresh[org.name] = Date()
+            }
+            note(tr("已用 VS Code 打开 eval-harness", "Opened eval-harness in VS Code"))
+            return
         }
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
@@ -531,9 +590,8 @@ final class Store: ObservableObject {
     }
 
     func note(_ s: String) {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        message = "\(f.string(from: Date()))  \(s)"
+        // 和状态栏里「更新于」同一种时间格式
+        message = "\(Date().formatted(Date.FormatStyle(date: .omitted, time: .standard, locale: L10n.locale)))  \(s)"
     }
 
     // MARK: refresh loop
@@ -555,7 +613,7 @@ final class Store: ObservableObject {
     }
 
     func refresh(_ org: OrgConfig) async {
-        guard !loadingOrgs.contains(org.name) else { return }
+        guard !isDemoMode, !loadingOrgs.contains(org.name) else { return }
         loadingOrgs.insert(org.name)
         defer { loadingOrgs.remove(org.name) }
         let api = BrevAPI(key: org.api_key)
@@ -638,6 +696,7 @@ final class Store: ObservableObject {
     // MARK: actions
 
     func start(_ list: [Instance]) async {
+        if isDemoMode { note(tr("演示模式：不会真的启动", "Demo mode: nothing is started")); return }
         for inst in list {
             guard let org = orgConfig(inst.org) else { continue }
             do {
@@ -653,6 +712,7 @@ final class Store: ObservableObject {
     }
 
     func stop(_ list: [Instance]) async {
+        if isDemoMode { note(tr("演示模式：不会真的停止", "Demo mode: nothing is stopped")); return }
         for inst in list {
             guard let org = orgConfig(inst.org) else { continue }
             do {
@@ -676,6 +736,7 @@ final class Store: ObservableObject {
     }
 
     func openInstance(_ inst: Instance, _ kind: LaunchKind, viaCLI: Bool = false) {
+        if isDemoMode { note(tr("演示模式：不会真的打开", "Demo mode: nothing is opened")); return }
         guard let org = orgConfig(inst.org) else { return }
         if viaCLI || !inst.canSSH || (inst.access == .other && !inst.keyAuthorized) {
             openViaCLI(inst, org, kind)
@@ -751,6 +812,7 @@ final class Store: ObservableObject {
     }
 
     func setCLIActive(_ name: String) {
+        if isDemoMode { return }
         guard let brev = Paths.brevCLI else { note(tr("找不到 brev CLI", "brev CLI not found")); return }
         note(tr("正在执行 brev set \(name)…", "Running brev set \(name)…"))
         Task {
@@ -789,7 +851,7 @@ struct BrevConsoleApp: App {
         Window("Brev Console", id: "main") {
             ContentView()
                 .environmentObject(store)
-                .frame(minWidth: 880, minHeight: 440)
+                .frame(minWidth: 880, minHeight: isDemoMode ? 240 : 440)
         }
         .defaultSize(width: 1100, height: 620)
         .commands {
@@ -820,10 +882,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 调试用：BREV_CONSOLE_SNAPSHOT=/path.png 时，延迟几秒把自己的窗口存成 PNG（不需要录屏权限）
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
+        switch env["BREV_CONSOLE_APPEARANCE"] {
+        case "light": NSApp.appearance = NSAppearance(named: .aqua)
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        default: break
+        }
         guard let path = env["BREV_CONSOLE_SNAPSHOT"] else { return }
         let delay = Double(env["BREV_CONSOLE_SNAPSHOT_DELAY"] ?? "") ?? 6
+        // BREV_CONSOLE_SNAPSHOT_SIZE=1000x420：截图前把窗口内容区调成这个大小
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            NSApp.activate(ignoringOtherApps: true)
+            if let size = env["BREV_CONSOLE_SNAPSHOT_SIZE"]?.split(separator: "x").compactMap({ Double($0) }), size.count == 2,
+               let win = NSApp.windows.first(where: { $0.isVisible }) {
+                win.setContentSize(NSSize(width: size[0], height: size[1]))
+                win.center()
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            var captured = false
+            // 优先用窗口服务器合成后的真实画面（含玻璃侧边栏/工具栏和阴影）；自己的窗口不需要录屏权限
             if let win = NSApp.windows.first(where: { $0.isVisible }),
+               let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") {
+                typealias CreateImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+                let createImage = unsafeBitCast(sym, to: CreateImage.self)
+                // kCGWindowListOptionIncludingWindow = 8；kCGWindowImageBestResolution = 8（含窗口阴影）
+                if let cg = createImage(.null, 8, UInt32(win.windowNumber), 8)?.takeRetainedValue() {
+                    let rep = NSBitmapImageRep(cgImage: cg)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                    captured = true
+                }
+            }
+            if !captured, let win = NSApp.windows.first(where: { $0.isVisible }),
                let view = win.contentView?.superview ?? win.contentView,
                let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
                 view.cacheDisplay(in: view.bounds, to: rep)
@@ -1044,6 +1133,9 @@ struct InstancesView: View {
         .navigationTitle(org)
         .searchable(text: $search, placement: .toolbar, prompt: tr("搜索名称 / ID / 机型", "Search name / ID / type"))
         .toolbar { toolbar }
+        .onAppear {
+            if isDemoMode, selection.isEmpty, let i = rows.first(where: { $0.name == "eval-harness" }) { selection = [i.id] }
+        }
     }
 
     private var table: some View {
